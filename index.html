@@ -104,7 +104,7 @@ footer{padding:20px;text-align:center;color:var(--muted);font-size:13px}
 <script type="module">
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
 import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,signOut,sendEmailVerification} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
-import {getFirestore,doc,getDoc,setDoc,deleteDoc,collection,query,where,onSnapshot,runTransaction,writeBatch} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+import {getFirestore,doc,getDoc,setDoc,deleteDoc,collection,query,where,onSnapshot,runTransaction,writeBatch,serverTimestamp} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 const app=initializeApp({apiKey:"AIzaSyBN0upeHSSumkUFvYEb9x9e0ti81nH9rSo",authDomain:"liga-nueva-calera-de-tango.firebaseapp.com",projectId:"liga-nueva-calera-de-tango",storageBucket:"liga-nueva-calera-de-tango.firebasestorage.app",messagingSenderId:"22682983108",appId:"1:22682983108:web:cb7b03b840977999164791"});
 const auth=getAuth(app),db=getFirestore(app),adminEmail='tesoreria.nct@gmail.com';
 function showView(view){
@@ -484,6 +484,50 @@ backupButton.addEventListener('click',()=>{
 const selectorMultas=$('club-multas');
 CLUBES_MULTAS.forEach(club=>{const option=document.createElement('option');option.value=club;option.textContent=club;selectorMultas.append(option)});
 const formatoCLP=n=>new Intl.NumberFormat('es-CL',{style:'currency',currency:'CLP',maximumFractionDigits:0}).format(n);
+// Comprobantes privados: nunca se acredita un pago sin revisión.
+let transferencias={}, transferenciasListas=false, cancelarTransferencias=null;
+const fechaChile=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Santiago'}).format(new Date());
+function botonTransferencia(texto,accion,color='#175ca0'){
+ const b=document.createElement('button');b.type='button';b.textContent=texto;b.style.cssText='margin:3px;padding:6px 10px;background:'+color;
+ b.onclick=async()=>{b.disabled=true;try{await accion()}catch(e){alert('No se pudo completar: '+(e.message||e.code))}finally{b.disabled=false}};return b;
+}
+function subirTransferencia(id,m){
+ const f=document.createElement('dialog');f.style.cssText='max-width:460px;width:90%;border:1px solid #ccd;border-radius:12px;padding:20px';
+ const form=document.createElement('form');const h=document.createElement('h3');h.textContent='Enviar comprobante de transferencia';form.append(h);
+ const campo=(label,tipo)=>{const l=document.createElement('label');l.textContent=label;l.style.display='block';const i=document.createElement('input');i.type=tipo;i.required=true;i.style.cssText='display:block;width:100%;margin:6px 0 12px';l.append(i);form.append(l);return i};
+ const monto=campo('Monto transferido ($)','number');monto.min=1;monto.max=Number(m.monto)-Number(m.abonado);monto.step=1;monto.value=monto.max;
+ const fecha=campo('Fecha de transferencia','date');fecha.value=fechaChile();fecha.max=fechaChile();
+ const archivo=campo('Comprobante PDF, JPG o PNG (máximo 500 KB)','file');archivo.accept='application/pdf,image/jpeg,image/png';
+ const msg=document.createElement('p');msg.setAttribute('role','status');const enviar=document.createElement('button');enviar.type='submit';enviar.textContent='Enviar a Tesorería';
+ form.append(enviar,botonTransferencia('Cancelar',()=>f.close(),'#526a7e'),msg);f.append(form);document.body.append(f);f.addEventListener('close',()=>f.remove());f.showModal();
+ form.onsubmit=async e=>{e.preventDefault();enviar.disabled=true;try{
+ const file=archivo.files[0];if(!file||file.size>500000||!['application/pdf','image/jpeg','image/png'].includes(file.type))throw Error('Selecciona un archivo válido de hasta 500 KB.');
+ const data=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=no;r.readAsDataURL(file)});
+ await setDoc(doc(db,'comprobantes_transferencias',id),{club:m.club,multaId:id,estado:'pendiente_revision',monto:Number(monto.value),archivo:data,nombreArchivo:file.name.slice(0,200),tipoArchivo:file.type,fechaEnvio:serverTimestamp(),fechaTransferencia:fecha.value});f.close();
+ }catch(e){msg.textContent='No se pudo enviar: '+(e.message||e.code);enviar.disabled=false}};
+}
+function descargarTransferencia(t){
+ const tipos=['application/pdf','image/jpeg','image/png'];if(!tipos.includes(t.tipoArchivo)||!String(t.archivo).startsWith('data:'+t.tipoArchivo+';base64,'))throw Error('Archivo inválido');
+ const bytes=Uint8Array.from(atob(t.archivo.split(',')[1]),c=>c.charCodeAt(0));const url=URL.createObjectURL(new Blob([bytes],{type:t.tipoArchivo}));const a=document.createElement('a');a.href=url;a.download='transferencia.'+({'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png'}[t.tipoArchivo]);a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
+async function revisarTransferencia(id,aprobar){
+ if(!isAdmin())return;const motivo=aprobar?'':prompt('Motivo del rechazo:');if(!aprobar&&!motivo?.trim())return;
+ if(!confirm(aprobar?'¿Confirmas que verificaste el ingreso bancario y deseas registrar el abono?':'¿Rechazar el comprobante y reactivar la cobranza?'))return;
+ await runTransaction(db,async tx=>{const ref=doc(db,'comprobantes_transferencias',id),deuda=doc(db,'multas',id);const a=await tx.get(ref),b=await tx.get(deuda);if(!a.exists()||!b.exists())throw Error('Registro inexistente');const t=a.data(),m=b.data();if(t.estado!=='pendiente_revision'||t.club!==m.club)throw Error('El registro cambió');
+ if(aprobar){const saldo=Number(m.monto)-Number(m.abonado);if(!Number.isSafeInteger(t.monto)||t.monto<=0||t.monto>saldo||m.concepto==='Devoluciones')throw Error('Monto incompatible con saldo actual');const abonado=Number(m.abonado)+t.monto;tx.update(deuda,{abonado,...(abonado===Number(m.monto)?{fechaPago:t.fechaTransferencia}:{})});}
+ tx.update(ref,{estado:aprobar?'aprobado':'rechazado',motivo:motivo||'',fechaRevision:serverTimestamp()});});
+}
+async function habilitarNuevoComprobante(id){
+ if(!isAdmin()||!confirm('¿Archivar el comprobante revisado y habilitar un nuevo envío?'))return;
+ const ref=doc(db,'comprobantes_transferencias',id);const historial=doc(collection(db,'configuracion_privada'));
+ await runTransaction(db,async tx=>{const a=await tx.get(ref);if(!a.exists()||!['aprobado','rechazado'].includes(a.data().estado))throw Error('No se puede archivar un comprobante pendiente');tx.set(historial,{...a.data(),tipo:'historial_transferencia'});tx.delete(ref)});
+}
+onAuthStateChanged(auth,async u=>{
+ if(cancelarTransferencias)cancelarTransferencias();cancelarTransferencias=null;transferencias={};transferenciasListas=false;
+ if(!u)return;let q=collection(db,'comprobantes_transferencias');
+ if(!(u.email===adminEmail&&u.emailVerified)){try{const p=await getDoc(doc(db,'usuarios',u.uid));if(auth.currentUser?.uid!==u.uid||!p.exists()||p.data().rol!=='club')return;q=query(q,where('club','==',p.data().club))}catch(e){return}}
+ cancelarTransferencias=onSnapshot(q,snap=>{transferencias={};snap.forEach(d=>transferencias[d.id]=d.data());transferenciasListas=true;renderMultas()},e=>{transferenciasListas=false;renderMultas();$('multas-estado').textContent='No se pudieron consultar los comprobantes: '+e.code});
+});
 function renderMultas(){
  const club=isAdmin()?selectorMultas.value:clubAutorizado;
  $('multas-form').hidden=!isAdmin();
@@ -506,14 +550,23 @@ function renderMultas(){
   const hoy=new Date().toLocaleDateString('en-CA');
   const pagado=Number(m.abonado)>=Number(m.monto)&&Number(m.monto)>0;
   const vencido=!pagado&&!!m.vencimiento&&m.vencimiento<hoy;
-  const estado=pagado?'Pagado':vencido?'Vencido':Number(m.abonado)>0?'Abono parcial':'Pendiente';
-  tr.style.backgroundColor=pagado?'#e1f5e7':vencido?'#fde7e7':'';
+  const transferencia=transferencias[id];const enRevision=transferencia?.estado==='pendiente_revision';
+  const estado=enRevision?'Pendiente de revisión':pagado?'Pagado':vencido?'Vencido':Number(m.abonado)>0?'Abono parcial':'Pendiente';
+  tr.style.backgroundColor=enRevision?'#fff1c2':pagado?'#e1f5e7':vencido?'#fde7e7':'';
   for(const value of [m.fecha,m.vencimiento,m.concepto||'Multas',m.detalle,formatoCLP(m.monto),formatoCLP(m.abonado),formatoCLP(saldo),estado]){
    const td=document.createElement('td');td.textContent=value;
-   if(value===estado){td.style.fontWeight='700';td.style.color=pagado?'#146c35':vencido?'#b42318':''}
+   if(value===estado){td.style.fontWeight='700';td.style.color=enRevision?'#946200':pagado?'#146c35':vencido?'#b42318':''}
    tr.append(td);
   }
   const actions=document.createElement('td');
+  if(transferenciasListas&&transferencia){
+   actions.append(botonTransferencia('Descargar transferencia',()=>descargarTransferencia(transferencia)));
+   const info=document.createElement('p');info.textContent='Transferencia: '+formatoCLP(transferencia.monto)+' · '+transferencia.estado+(transferencia.motivo?' · '+transferencia.motivo:'');actions.append(info);
+   if(isAdmin()&&enRevision){actions.append(botonTransferencia('Aprobar',()=>revisarTransferencia(id,true),'#176c4b'),botonTransferencia('Rechazar',()=>revisarTransferencia(id,false),'#b42318'));}
+   if(isAdmin()&&!enRevision&&saldo>0)actions.append(botonTransferencia('Habilitar nuevo envío',()=>habilitarNuevoComprobante(id)));
+  }else if(transferenciasListas&&!isAdmin()&&clubAutorizado===m.club&&saldo>0&&m.concepto!=='Devoluciones')actions.append(botonTransferencia('Subir comprobante',()=>subirTransferencia(id,m)));
+  if(enRevision){tr.append(actions);tbody.append(tr);continue;}
+
   if(estado==='Pagado'){
    const receipt=document.createElement('button');receipt.type='button';receipt.textContent='Emitir comprobante';receipt.style.cssText='padding:6px 10px;background:#176c4b;margin:3px';
    receipt.addEventListener('click',()=>emitirComprobanteMulta(id,m));
